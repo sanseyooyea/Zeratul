@@ -1,8 +1,100 @@
 (function () {
 	"use strict";
 
-	var CLOSE_THRESHOLD = 200;
+	var CLOSE_THRESHOLD = 200; // default, updated from App.state.closeThreshold
 	var MAX_EXPANSION_PACKS = 100;
+
+	var STRATEGY_DEFS = [
+		{key: 'balanced',    label: '均衡期望',   metricLabel: '期望剩余',  desc: '综合奇数/偶数两种结果，使反馈后平均剩余候选数最少。通用推荐，适合大多数局面。'},
+		{key: 'minimax',     label: '最坏最优',   metricLabel: '最坏情况',  desc: '保证最坏情况下剩余候选数最少，避免"猜了等于白猜"的风险。适合求稳。'},
+		{key: 'dimension',   label: '维度隔离',   metricLabel: '重叠维度',  desc: '优先选择只在单一维度（种族/单位数/价值）与候选集重叠的牌，奇数反馈可直接锁定匹配维度。'},
+		{key: 'lookahead',   label: '两步前瞻',   metricLabel: '前瞻期望',  desc: '模拟当前一步+下一步的两步组合效果，寻找两步总期望最优的牌。计算量较大，候选多时自动回退。'},
+		{key: 'minesweeper', label: '扫雷模式',   metricLabel: '偶数剩余',  desc: '优先选择偶数反馈时能排除最多候选的牌。适合通过"偶数/0"快速缩小范围的扫雷式玩法。'}
+	];
+
+	var STRATEGY_SCORERS = {
+		balanced: function (results) {
+			for (var i = 0; i < results.length; i++) {
+				var r = results[i];
+				var total = r.closeCount + r.notCloseCount;
+				r.score = total > 0 ? (r.closeCount * r.closeCount + r.notCloseCount * r.notCloseCount) / total : total;
+			}
+			results.sort(function (a, b) { return a.score - b.score; });
+			return results;
+		},
+		minimax: function (results) {
+			for (var i = 0; i < results.length; i++) {
+				var r = results[i];
+				r.score = Math.max(r.closeCount, r.notCloseCount);
+			}
+			results.sort(function (a, b) { return a.score - b.score; });
+			return results;
+		},
+		dimension: function (results, candidates) {
+			for (var i = 0; i < results.length; i++) {
+				var r = results[i];
+				var card = r.card;
+				var raceOverlap = 0, numberOverlap = 0, valueOverlap = 0;
+				for (var ci = 0; ci < candidates.length; ci++) {
+					var cand = candidates[ci];
+					if (card.race === cand.race) raceOverlap++;
+					if (card.number === cand.number) numberOverlap++;
+					if (Math.abs(card.value - cand.value) <= CLOSE_THRESHOLD) valueOverlap++;
+				}
+				var dimCount = 0;
+				if (raceOverlap > 0) dimCount++;
+				if (numberOverlap > 0) dimCount++;
+				if (valueOverlap > 0) dimCount++;
+				r.dimCount = dimCount;
+				var total = r.closeCount + r.notCloseCount;
+				r.score = dimCount * 10000 + (total > 0 ? (r.closeCount * r.closeCount + r.notCloseCount * r.notCloseCount) / total : total);
+			}
+			results.sort(function (a, b) { return a.score - b.score; });
+			return results;
+		},
+		lookahead: function (results, candidates, self) {
+			// Performance guard
+			if (results.length * candidates.length > 50000) {
+				results = STRATEGY_SCORERS.balanced(results);
+				results._fallback = true;
+				return results;
+			}
+			// Build pool results for _bestSingleStep
+			var poolResults = results;
+			for (var i = 0; i < results.length; i++) {
+				var r = results[i];
+				var total = r.closeCount + r.notCloseCount;
+				if (total === 0 || r.closeCount === 0 || r.notCloseCount === 0) {
+					r.score = total;
+					continue;
+				}
+				// Simulate close subset
+				var closeSubset = [];
+				var notCloseSubset = [];
+				for (var ci = 0; ci < candidates.length; ci++) {
+					if (self.isClose(r.card, candidates[ci])) {
+						closeSubset.push(candidates[ci]);
+					} else {
+						notCloseSubset.push(candidates[ci]);
+					}
+				}
+				var bestClose = closeSubset.length <= 1 ? closeSubset.length : self._bestSingleStep(poolResults, closeSubset);
+				var bestNot = notCloseSubset.length <= 1 ? notCloseSubset.length : self._bestSingleStep(poolResults, notCloseSubset);
+				r.score = (closeSubset.length / total) * bestClose + (notCloseSubset.length / total) * bestNot;
+			}
+			results.sort(function (a, b) { return a.score - b.score; });
+			return results;
+		},
+		minesweeper: function (results) {
+			for (var i = 0; i < results.length; i++) {
+				var r = results[i];
+				var total = r.closeCount + r.notCloseCount;
+				r.score = r.notCloseCount * 10000 + (total > 0 ? (r.closeCount * r.closeCount + r.notCloseCount * r.notCloseCount) / total : total);
+			}
+			results.sort(function (a, b) { return a.score - b.score; });
+			return results;
+		}
+	};
 
 	var RACE_CN = {
 		'Protess': '星灵',
@@ -74,7 +166,10 @@
 			enabledPacks: ['core'],
 			predictionLevels: [],
 			sidebarCollapsed: false,
-			excludedCardIds: []
+			excludedCardIds: [],
+			closeThreshold: 200,
+			selectedStrategy: 'balanced',
+			tavernLevel: 0
 		},
 
 		init: function () {
@@ -105,6 +200,7 @@
 				constraintSummary: document.getElementById('constraintSummary'),
 				candidateStats: document.getElementById('candidateStats'),
 				sortSelect: document.getElementById('sortSelect'),
+				thresholdInput: document.getElementById('thresholdInput'),
 				prophecyModal: document.getElementById('prophecyModal'),
 				cancelProphecyBtn: document.getElementById('cancelProphecyBtn'),
 				confirmProphecyBtn: document.getElementById('confirmProphecyBtn'),
@@ -113,6 +209,8 @@
 				predictionStatus: document.getElementById('predictionStatus'),
 				predictionRecommendations: document.getElementById('predictionRecommendations'),
 				predictionLevelFilter: document.getElementById('predictionLevelFilter'),
+				predictionTavernFilter: document.getElementById('predictionTavernFilter'),
+				predictionStrategyFilter: document.getElementById('predictionStrategyFilter'),
 			sidebarToggle: document.getElementById('sidebarToggle'),
 			sidebar: document.querySelector('.sidebar'),
 			updateModal: document.getElementById('updateModal'),
@@ -149,6 +247,16 @@
 				self.persist();
 				self.renderCandidates();
 			});
+			this.els.thresholdInput.value = this.state.closeThreshold;
+			this.els.thresholdInput.addEventListener('change', function () {
+				var val = parseInt(self.els.thresholdInput.value, 10);
+				if (isNaN(val) || val < 1) val = 200;
+				self.state.closeThreshold = val;
+				CLOSE_THRESHOLD = val;
+				self.els.thresholdInput.value = val;
+				self.persist();
+				self.renderAll();
+			});
 
 			this.els.sidebarToggle.addEventListener('click', function () {
 				self.toggleSidebar();
@@ -165,6 +273,40 @@
 			window.addEventListener('click', function (e) {
 				if (e.target === self.els.prophecyModal) {
 					self.hideProphecyModal();
+				}
+			});
+
+			// Event delegation for historyTableBody
+			this.els.historyTableBody.addEventListener('click', function (e) {
+				var btn = e.target.closest('[data-action="remove"]');
+				if (btn) self.removeGuess(Number(btn.dataset.index));
+			});
+
+			// Event delegation for candidatesTableBody
+			this.els.candidatesTableBody.addEventListener('click', function (e) {
+				var prophecyBtn = e.target.closest('[data-action="prophecy"]');
+				if (prophecyBtn) { self.markProphecy(); return; }
+				var excludeBtn = e.target.closest('[data-action="exclude"]');
+				if (excludeBtn) self.excludeCandidate(excludeBtn.dataset.cardid);
+			});
+
+			// Event delegation for raceRow
+			this.els.raceRow.addEventListener('click', function (e) {
+				var btn = e.target.closest('.race-btn');
+				if (btn) {
+					self.state.selectedRace = btn.dataset.race;
+					self.renderRaceLevelSelectors();
+					self.renderCardButtons();
+				}
+			});
+
+			// Event delegation for levelRow
+			this.els.levelRow.addEventListener('click', function (e) {
+				var btn = e.target.closest('.level-btn');
+				if (btn) {
+					self.state.selectedLevel = btn.dataset.level;
+					self.renderRaceLevelSelectors();
+					self.renderCardButtons();
 				}
 			});
 		},
@@ -262,6 +404,8 @@
 						});
 					});
 					self.state.cards = cards;
+					self.cardMap = {};
+					cards.forEach(function(c) { self.cardMap[c.id] = c; });
 					var names = datasets.map(function (d) {
 						return d.name;
 					}).join(', ');
@@ -385,16 +529,9 @@
 		},
 
 		candidateConsistent: function (candidate) {
-			var cards = this.state.cards;
 			for (var i = 0; i < this.state.guesses.length; i++) {
 				var g = this.state.guesses[i];
-				var picked = null;
-				for (var j = 0; j < cards.length; j++) {
-					if (cards[j].id === g.cardId) {
-						picked = cards[j];
-						break;
-					}
-				}
+				var picked = this.cardMap[g.cardId];
 				if (!picked) return false;
 				var close = this.isClose(picked, candidate);
 				if (g.feedback === 'close' && !close) return false;
@@ -440,10 +577,7 @@
 			var notCloseCards = [];
 			for (var i = 0; i < guesses.length; i++) {
 				var g = guesses[i];
-				var picked = null;
-				for (var j = 0; j < cards.length; j++) {
-					if (cards[j].id === g.cardId) { picked = cards[j]; break; }
-				}
+				var picked = self.cardMap[g.cardId];
 				if (!picked) continue;
 				if (g.feedback === 'close') closeCards.push(picked);
 				else notCloseCards.push(picked);
@@ -469,6 +603,115 @@
 			var maxIter = 10;
 			while (changed && maxIter-- > 0) {
 				changed = false;
+
+				// Intersection inference: when multiple close cards exist, intersect their possible values
+				if (closeCards.length > 1) {
+					// Race intersection
+					if (possibleRaces === null) {
+						var raceIntersection = null;
+						for (var iri = 0; iri < closeCards.length; iri++) {
+							var icc = closeCards[iri];
+							var irp = !excludedRaces[icc.race];
+							var inp = !excludedNumbers[icc.number] && (possibleNumbers === null || !!possibleNumbers[icc.number]);
+							var ivp = self.isValueDimPossible(icc.value, excludedValueCenters);
+							if (!irp) continue; // race already excluded for this card
+							// Only consider cards where race is a possible matching dimension
+							if (inp || ivp) {
+								// This close card could match on non-race dims, so race is not forced
+								// Collect possible races: the card's race (if not excluded)
+							}
+							// Collect races that are possible for this close card
+							var cardPossibleRaces = {};
+							// The close card's own race is one possibility
+							if (!excludedRaces[icc.race]) cardPossibleRaces[icc.race] = true;
+							// If number or value dims are possible, any non-excluded race could be the answer
+							if (inp || ivp) {
+								cardPossibleRaces = null; // unconstrained on race
+							}
+							if (cardPossibleRaces === null) {
+								// This card doesn't constrain race
+								continue;
+							}
+							if (raceIntersection === null) {
+								raceIntersection = cardPossibleRaces;
+							} else {
+								var newIntersection = {};
+								for (var rk in raceIntersection) {
+									if (cardPossibleRaces[rk]) newIntersection[rk] = true;
+								}
+								raceIntersection = newIntersection;
+							}
+						}
+						if (raceIntersection !== null && Object.keys(raceIntersection).length === 1) {
+							possibleRaces = raceIntersection;
+							var lockedRace = Object.keys(raceIntersection)[0];
+							for (var lri = 0; lri < cards.length; lri++) {
+								if (cards[lri].race !== lockedRace) excludedRaces[cards[lri].race] = true;
+							}
+							changed = true;
+						}
+					}
+
+					// Number intersection
+					if (possibleNumbers === null) {
+						var numIntersection = null;
+						for (var ini = 0; ini < closeCards.length; ini++) {
+							var ncc = closeCards[ini];
+							var nrp = !excludedRaces[ncc.race] && (possibleRaces === null || !!possibleRaces[ncc.race]);
+							var nnp = !excludedNumbers[ncc.number];
+							var nvp = self.isValueDimPossible(ncc.value, excludedValueCenters);
+							if (!nnp) continue;
+							var cardPossibleNums = {};
+							if (!excludedNumbers[ncc.number]) cardPossibleNums[ncc.number] = true;
+							if (nrp || nvp) {
+								cardPossibleNums = null; // unconstrained on number
+							}
+							if (cardPossibleNums === null) continue;
+							if (numIntersection === null) {
+								numIntersection = cardPossibleNums;
+							} else {
+								var newNumInt = {};
+								for (var nk in numIntersection) {
+									if (cardPossibleNums[nk]) newNumInt[nk] = true;
+								}
+								numIntersection = newNumInt;
+							}
+						}
+						if (numIntersection !== null && Object.keys(numIntersection).length === 1) {
+							possibleNumbers = numIntersection;
+							var lockedNum = Object.keys(numIntersection)[0];
+							for (var lni = 0; lni < cards.length; lni++) {
+								if (String(cards[lni].number) !== lockedNum) excludedNumbers[cards[lni].number] = true;
+							}
+							changed = true;
+						}
+					}
+
+					// Value range intersection
+					if (possibleValueIntervals === null) {
+						var valLo = -Infinity, valHi = Infinity;
+						var hasValueConstraint = false;
+						for (var ivi = 0; ivi < closeCards.length; ivi++) {
+							var vcc = closeCards[ivi];
+							var vrp = !excludedRaces[vcc.race] && (possibleRaces === null || !!possibleRaces[vcc.race]);
+							var vnp = !excludedNumbers[vcc.number] && (possibleNumbers === null || !!possibleNumbers[vcc.number]);
+							var vvp = self.isValueDimPossible(vcc.value, excludedValueCenters);
+							// Only constrain value if this close card MUST match on value
+							if (!vrp && !vnp && vvp) {
+								var cLo = vcc.value - CLOSE_THRESHOLD;
+								var cHi = vcc.value + CLOSE_THRESHOLD;
+								if (cLo > valLo) valLo = cLo;
+								if (cHi < valHi) valHi = cHi;
+								hasValueConstraint = true;
+							}
+						}
+						if (hasValueConstraint && valLo <= valHi) {
+							possibleValueIntervals = [valLo, valHi];
+							changed = true;
+						}
+					}
+				}
+
 				for (var ci = 0; ci < closeCards.length; ci++) {
 					var cc = closeCards[ci];
 					var rp = !excludedRaces[cc.race] && (possibleRaces === null || !!possibleRaces[cc.race]);
@@ -679,11 +922,38 @@
 
 		// --- Prediction ---
 
-		calcRecommendations: function (candidates) {
+		_bestSingleStep: function (poolResults, subset) {
+			if (subset.length <= 1) return subset.length;
+			var seen = {};
+			var best = subset.length;
+			for (var i = 0; i < poolResults.length; i++) {
+				var r = poolResults[i];
+				var card = r.card;
+				var vg = Math.round(card.value / CLOSE_THRESHOLD);
+				var dKey = card.race + '|' + card.number + '|' + vg;
+				if (seen[dKey]) continue;
+				seen[dKey] = true;
+				var cc = 0;
+				for (var ci = 0; ci < subset.length; ci++) {
+					if (this.isClose(card, subset[ci])) cc++;
+				}
+				var nc = subset.length - cc;
+				var total = subset.length;
+				var er = total;
+				if (total > 0 && cc > 0 && nc > 0) {
+					er = (cc * cc + nc * nc) / total;
+				}
+				if (er < best) best = er;
+			}
+			return best;
+		},
+
+		calcRecommendations: function (candidates, strategy) {
 			var self = this;
 			var cards = this.state.cards;
 			var guesses = this.state.guesses;
 			var predictionLevels = this.state.predictionLevels;
+			var tavernLevel = this.state.tavernLevel;
 
 			// All usable cards (from enabled packs, excluding already guessed)
 			var usedIds = {};
@@ -693,34 +963,53 @@
 			var pool = cards.filter(function (c) {
 				if (usedIds[c.id]) return false;
 				if (predictionLevels.length > 0 && predictionLevels.indexOf(c.level) === -1) return false;
+				if (tavernLevel > 0 && c.level > tavernLevel) return false;
 				return true;
 			});
 
+			// Dedup pool by (race, number, valueGroup) — cards with identical attributes
+			// produce identical close/notClose splits, so only compute one representative per group
+			var groupMap = {};
+			var groupReps = [];
+			for (var gi = 0; gi < pool.length; gi++) {
+				var gp = pool[gi];
+				var vg = Math.round(gp.value / CLOSE_THRESHOLD);
+				var gKey = gp.race + '|' + gp.number + '|' + vg;
+				if (!groupMap[gKey]) {
+					groupMap[gKey] = {rep: gp, members: [gp]};
+					groupReps.push(groupMap[gKey]);
+				} else {
+					groupMap[gKey].members.push(gp);
+				}
+			}
+
 			var results = [];
-			for (var pi = 0; pi < pool.length; pi++) {
-				var p = pool[pi];
+			for (var pi = 0; pi < groupReps.length; pi++) {
+				var p = groupReps[pi].rep;
 				var closeCount = 0;
 				for (var ci = 0; ci < candidates.length; ci++) {
 					if (self.isClose(p, candidates[ci])) closeCount++;
 				}
 				var notCloseCount = candidates.length - closeCount;
-				var total = candidates.length;
-				var infoGain = 0;
-				if (total > 0 && closeCount > 0 && notCloseCount > 0) {
-					var p1 = closeCount / total;
-					var p2 = notCloseCount / total;
-					infoGain = -p1 * Math.log2(p1) - p2 * Math.log2(p2);
+				// Expand back to all members in this group
+				var members = groupReps[pi].members;
+				for (var mi = 0; mi < members.length; mi++) {
+					results.push({card: members[mi], closeCount: closeCount, notCloseCount: notCloseCount, score: 0});
 				}
-				results.push({card: p, infoGain: infoGain, closeCount: closeCount, notCloseCount: notCloseCount});
 			}
 
+			// Strategy dispatch
+			var scorer = STRATEGY_SCORERS[strategy] || STRATEGY_SCORERS.balanced;
+			results = scorer(results, candidates, self);
+			var fallback = results._fallback;
+
+			// Filter out cards with no information gain
 			results = results.filter(function (r) {
-				return r.infoGain > 0;
+				return r.closeCount > 0 && r.notCloseCount > 0;
 			});
-			results.sort(function (a, b) {
-				return b.infoGain - a.infoGain;
-			});
-			return results.slice(0, 10);
+			var out = results.slice(0, 10);
+			if (fallback) out._fallback = true;
+			return out;
 		},
 
 		renderPrediction: function () {
@@ -728,6 +1017,8 @@
 			var candidates = this.getCandidates();
 			var statusEl = this.els.predictionStatus;
 			var recEl = this.els.predictionRecommendations;
+			var tavernEl = this.els.predictionTavernFilter;
+			var strategyEl = this.els.predictionStrategyFilter;
 
 			var coreTotal = 0;
 			this.state.cards.forEach(function (c) {
@@ -742,6 +1033,8 @@
 					'<div class="prediction-progress-bar"><div class="prediction-progress-fill" style="width:0%"></div></div>';
 				recEl.innerHTML = '<div class="prediction-hint">请先进场一张卡牌，获得隐刀反馈后开始推荐</div>';
 				this.els.predictionLevelFilter.innerHTML = '';
+				tavernEl.innerHTML = '';
+				strategyEl.innerHTML = '';
 				return;
 			}
 
@@ -749,6 +1042,8 @@
 				statusEl.innerHTML = '<div class="prediction-warn">无候选牌，请检查记录</div>';
 				recEl.innerHTML = '';
 				this.els.predictionLevelFilter.innerHTML = '';
+				tavernEl.innerHTML = '';
+				strategyEl.innerHTML = '';
 				return;
 			}
 
@@ -763,6 +1058,8 @@
 					raceName(c.race) + ' · ' + c.number + '单位 · ' + c.value + '价值' +
 					'</div></div>';
 				this.els.predictionLevelFilter.innerHTML = '';
+				tavernEl.innerHTML = '';
+				strategyEl.innerHTML = '';
 				return;
 			}
 
@@ -789,7 +1086,7 @@
 			var availLevels = Object.keys(levelSet).map(Number).sort(function (a, b) { return a - b; });
 			var predLvls = this.state.predictionLevels;
 			var allSel = predLvls.length === 0 ? ' selected' : '';
-			var filterHtml = '<button type="button" class="pred-level-btn' + allSel + '" data-level="all">全部</button>';
+			var filterHtml = '<span class="prediction-filter-label">推荐等级</span><button type="button" class="pred-level-btn' + allSel + '" data-level="all">全部</button>';
 			filterHtml += availLevels.map(function (lv) {
 				var sel = predLvls.length === 1 && predLvls[0] === lv ? ' selected' : '';
 				return '<button type="button" class="pred-level-btn' + sel + '" data-level="' + lv + '">' + lv + '</button>';
@@ -807,7 +1104,56 @@
 				});
 			});
 
-			var recs = this.calcRecommendations(candidates);
+			// Render tavern level buttons
+			var curTavern = this.state.tavernLevel || 0;
+			var tavernHtml = '<span class="prediction-filter-label">酒馆等级</span>';
+			var tavernAllSel = curTavern === 0 ? ' selected' : '';
+			tavernHtml += '<button type="button" class="pred-level-btn' + tavernAllSel + '" data-tavern="0">全部</button>';
+			for (var ti = 1; ti <= 6; ti++) {
+				var tsel = curTavern === ti ? ' selected' : '';
+				tavernHtml += '<button type="button" class="pred-level-btn' + tsel + '" data-tavern="' + ti + '">\u2264' + ti + '</button>';
+			}
+			tavernEl.innerHTML = tavernHtml;
+
+			tavernEl.querySelectorAll('[data-tavern]').forEach(function (btn) {
+				btn.addEventListener('click', function () {
+					self.state.tavernLevel = Number(btn.dataset.tavern);
+					self.persist();
+					self.renderPrediction();
+				});
+			});
+
+			// Render strategy buttons
+			var curStrategy = this.state.selectedStrategy || 'balanced';
+			var stratHtml = '';
+			var curStrategyDesc = '';
+			for (var si = 0; si < STRATEGY_DEFS.length; si++) {
+				var sd = STRATEGY_DEFS[si];
+				var ssel = sd.key === curStrategy ? ' selected' : '';
+				if (sd.key === curStrategy) curStrategyDesc = sd.desc;
+				stratHtml += '<button type="button" class="pred-strategy-btn' + ssel + '" data-strategy="' + sd.key + '" title="' + sd.desc + '">' + sd.label + '</button>';
+			}
+			if (curStrategyDesc) {
+				stratHtml += '<div class="prediction-strategy-desc">' + curStrategyDesc + '</div>';
+			}
+			strategyEl.innerHTML = stratHtml;
+
+			strategyEl.querySelectorAll('.pred-strategy-btn').forEach(function (btn) {
+				btn.addEventListener('click', function () {
+					self.state.selectedStrategy = btn.dataset.strategy;
+					self.persist();
+					self.renderPrediction();
+				});
+			});
+
+			// Calculate recommendations with current strategy
+			var recs = this.calcRecommendations(candidates, curStrategy);
+
+			// Lookahead fallback hint
+			if (recs._fallback) {
+				strategyEl.insertAdjacentHTML('beforeend', '<div class="prediction-strategy-hint">候选数较多，已自动回退到均衡期望策略</div>');
+			}
+
 			if (recs.length === 0) {
 				recEl.innerHTML = '<div class="prediction-hint">无可推荐牌</div>';
 				return;
@@ -816,10 +1162,22 @@
 			var maxRecs = window.innerWidth <= 768 ? 8 : recs.length;
 			if (recs.length > maxRecs) recs = recs.slice(0, maxRecs);
 
+			// Find metric label for current strategy
+			var metricLabel = '期望剩余';
+			for (var mi = 0; mi < STRATEGY_DEFS.length; mi++) {
+				if (STRATEGY_DEFS[mi].key === curStrategy) { metricLabel = STRATEGY_DEFS[mi].metricLabel; break; }
+			}
+
 			var html = '<div class="prediction-rec-title">推荐进场牌</div><div class="prediction-rec-grid">';
 			for (var i = 0; i < recs.length; i++) {
 				var r = recs[i];
-				var gainPct = Math.round(r.infoGain * 100);
+				var scoreDisplay;
+				switch (curStrategy) {
+					case 'dimension': scoreDisplay = r.dimCount + '维'; break;
+					case 'minimax':
+					case 'minesweeper': scoreDisplay = r.score; break;
+					default: scoreDisplay = Math.round(r.score * 10) / 10;
+				}
 				html += '<div class="prediction-rec-item">' +
 					'<span class="prediction-rec-rank">#' + (i + 1) + '</span>' +
 					'<div class="prediction-rec-body">' +
@@ -833,8 +1191,8 @@
 					'</div>' +
 					'</div>' +
 					'<div class="prediction-rec-gain">' +
-					'<div class="prediction-gain-value">' + gainPct + '%</div>' +
-					'<div class="prediction-gain-label">信息增益</div>' +
+					'<div class="prediction-gain-value">' + scoreDisplay + '</div>' +
+					'<div class="prediction-gain-label">' + metricLabel + '</div>' +
 					'</div>' +
 					'<button class="prediction-rec-use" data-cardid="' + r.card.id + '" data-race="' + r.card.race + '" data-level="' + r.card.level + '">选用</button>' +
 					'</div>';
@@ -865,7 +1223,6 @@
 		},
 
 		renderRaceLevelSelectors: function () {
-			var self = this;
 			var racesSet = {};
 			this.state.cards.forEach(function (c) {
 				if (c.race) racesSet[c.race] = true;
@@ -881,14 +1238,6 @@
 				races.map(function (r) {
 					return '<button type="button" class="race-btn' + (r === selRace ? ' selected' : '') + '" data-race="' + r + '">' + raceName(r) + '</button>';
 				}).join('');
-
-			this.els.raceRow.querySelectorAll('button.race-btn').forEach(function (btn) {
-				btn.onclick = function () {
-					self.state.selectedRace = btn.dataset.race;
-					self.renderRaceLevelSelectors();
-					self.renderCardButtons();
-				};
-			});
 
 			var levelsSet = {};
 			this.state.cards.forEach(function (c) {
@@ -908,13 +1257,6 @@
 					return '<button type="button" class="level-btn' + (String(l) === selLevel ? ' selected' : '') + '" data-level="' + l + '">' + l + '</button>';
 				}).join('');
 
-			this.els.levelRow.querySelectorAll('button.level-btn').forEach(function (btn) {
-				btn.onclick = function () {
-					self.state.selectedLevel = btn.dataset.level;
-					self.renderRaceLevelSelectors();
-					self.renderCardButtons();
-				};
-			});
 		},
 
 		renderCardButtons: function () {
@@ -955,15 +1297,8 @@
 		renderHistory: function () {
 			var self = this;
 			var tbody = this.els.historyTableBody;
-			var cards = this.state.cards;
 			tbody.innerHTML = this.state.guesses.map(function (g, idx) {
-				var c = null;
-				for (var i = 0; i < cards.length; i++) {
-					if (cards[i].id === g.cardId) {
-						c = cards[i];
-						break;
-					}
-				}
+				var c = self.cardMap[g.cardId];
 				if (!c) return '';
 				var fb = g.feedback === 'close' ? '获得' : '没有';
 				return '<tr>' +
@@ -978,12 +1313,6 @@
 					'<button class="danger btn-sm" data-action="remove" data-index="' + idx + '">移除</button>' +
 					'</td></tr>';
 			}).join('');
-
-			tbody.querySelectorAll('button[data-action="remove"]').forEach(function (btn) {
-				btn.addEventListener('click', function () {
-					self.removeGuess(Number(btn.dataset.index));
-				});
-			});
 		},
 
 		renderCandidates: function () {
@@ -1017,16 +1346,9 @@
 			});
 
 			var guesses = this.state.guesses;
-			var cards = this.state.cards;
 			this.els.candidatesTableBody.innerHTML = list.map(function (c) {
 				var hasClose = guesses.some(function (g) {
-					var picked = null;
-					for (var i = 0; i < cards.length; i++) {
-						if (cards[i].id === g.cardId) {
-							picked = cards[i];
-							break;
-						}
-					}
+					var picked = self.cardMap[g.cardId];
 					return picked && self.isClose(picked, c);
 				});
 
@@ -1053,19 +1375,8 @@
 					'</td></tr>';
 			}).join('');
 
-			this.els.candidatesTableBody.querySelectorAll('button[data-action="prophecy"]').forEach(function (btn) {
-				btn.addEventListener('click', function () {
-					self.markProphecy();
-				});
-			});
-			this.els.candidatesTableBody.querySelectorAll('button[data-action="exclude"]').forEach(function (btn) {
-				btn.addEventListener('click', function () {
-					self.excludeCandidate(btn.dataset.cardid);
-				});
-			});
-
 			var coreTotal = 0;
-			cards.forEach(function (c) {
+			this.state.cards.forEach(function (c) {
 				if (c.isCoreSet) coreTotal++;
 			});
 			var excludedCount = this.state.excludedCardIds.length;
@@ -1148,9 +1459,43 @@
 		// --- Persistence ---
 
 		persist: function () {
+			try {
+				var data = {
+					guesses: this.state.guesses,
+					excludedCardIds: this.state.excludedCardIds,
+					enabledPacks: this.state.enabledPacks,
+					sortBy: this.state.sortBy,
+					selectedRace: this.state.selectedRace,
+					selectedLevel: this.state.selectedLevel,
+					predictionLevels: this.state.predictionLevels,
+					closeThreshold: this.state.closeThreshold,
+					selectedStrategy: this.state.selectedStrategy,
+					tavernLevel: this.state.tavernLevel
+				};
+				localStorage.setItem('zeratul_state', JSON.stringify(data));
+			} catch (e) {}
 		},
 
 		restoreState: function () {
+			try {
+				var raw = localStorage.getItem('zeratul_state');
+				if (!raw) return;
+				var data = JSON.parse(raw);
+				if (!data || typeof data !== 'object') return;
+				if (Array.isArray(data.guesses)) this.state.guesses = data.guesses;
+				if (Array.isArray(data.excludedCardIds)) this.state.excludedCardIds = data.excludedCardIds;
+				if (Array.isArray(data.enabledPacks)) this.state.enabledPacks = data.enabledPacks;
+				if (typeof data.sortBy === 'string') this.state.sortBy = data.sortBy;
+				if (typeof data.selectedRace === 'string') this.state.selectedRace = data.selectedRace;
+				if (typeof data.selectedLevel === 'string') this.state.selectedLevel = data.selectedLevel;
+				if (Array.isArray(data.predictionLevels)) this.state.predictionLevels = data.predictionLevels;
+				if (typeof data.closeThreshold === 'number' && data.closeThreshold > 0) {
+					this.state.closeThreshold = data.closeThreshold;
+					CLOSE_THRESHOLD = data.closeThreshold;
+				}
+				if (typeof data.selectedStrategy === 'string') this.state.selectedStrategy = data.selectedStrategy;
+				if (typeof data.tavernLevel === 'number') this.state.tavernLevel = data.tavernLevel;
+			} catch (e) {}
 		}
 	};
 

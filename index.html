@@ -77,6 +77,8 @@
 				<h2>精准预测</h2>
 			</div>
 			<div class="prediction-level-filter" id="predictionLevelFilter"></div>
+			<div class="prediction-tavern-filter" id="predictionTavernFilter"></div>
+			<div class="prediction-strategy-filter" id="predictionStrategyFilter"></div>
 			<!-- 收敛状态 -->
 			<div id="predictionStatus" class="prediction-status"></div>
 			<!-- 推荐牌列表 -->
@@ -88,6 +90,9 @@
 				<h2>可能的预言牌</h2>
 				<div class="candidate-actions">
 					<button id="restoreAllBtn" class="secondary-btn btn-sm" style="display:none">恢复全部排除</button>
+					<label>阈值
+						<input id="thresholdInput" type="number" min="1" max="9999" value="200" style="width:60px;text-align:center;">
+					</label>
 					<label>排序
 						<select id="sortSelect">
 							<option value="race">种族</option>
